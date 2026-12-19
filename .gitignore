@@ -9,5 +9,7 @@
 *.sqlite3-*
 *.rusty-memory-backup-lock
 *.rusty-memory-backup-tmp-*.tmp*
+*.rusty-memory-db-lock
+*.rusty-memory-migrate-*.tmp*
 .env
 .env.*
