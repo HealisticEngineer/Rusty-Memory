@@ -21,7 +21,8 @@ stdout remains available for MCP messages.
 
 ## Requirements
 
-- Rust and Cargo with edition 2024 support: install them with
+- Rust and Cargo with edition 2024 support; backup locking requires Rust 1.89
+  or newer. Install them with
   [rustup](https://rustup.rs/).
 - C and C++ build tools, CMake, and libclang for the native dependencies. On
   Windows, install the **Desktop development with C++** workload using
@@ -74,6 +75,7 @@ The server reads these environment variables at startup:
 | --- | --- | --- |
 | `EMBED_MODEL_PATH` | `./models/nomic-embed-text-v1.5.Q8_0.gguf` | Path to the GGUF model. |
 | `MEMORY_DB_PATH` | `./vector_memory.db` | SQLite database path; created if absent. |
+| `MEMORY_AUTO_BACKUP` | `true` | Set to `false` to disable automatic database backups. |
 | `RUST_LOG` | `info` | Logging filter, for example `debug`. |
 
 Default paths are relative to the **server process's working directory**, not
@@ -86,6 +88,35 @@ Use the same model for a database throughout its lifetime. The database does
 not track model identity, so changing models can make existing embeddings
 incompatible even when their dimensions match. Start a new database or clear
 and recreate it before switching models.
+
+### Automatic backups
+
+Automatic backups are enabled by default. Set `MEMORY_AUTO_BACKUP` to `true`
+or `false` in the MCP environment; other values prevent startup. The first
+backup is due after the server has run for 15 minutes, with later backups
+approximately 15 minutes apart. Backups do not run while the server is stopped.
+
+Snapshots are written beside the database as
+`<database filename>.rusty-memory-backup-<timestamp>.db`. The server retains
+the two newest successful backups for that database. Multiple server processes
+using the same resolved database path coordinate backup timing and retention.
+Automatic backups require a file-backed database, not `:memory:`.
+The directory must support file locking and hard links and allow the server to
+create and remove files. A `.rusty-memory-backup-lock` file is kept for
+coordination; do not remove it while servers are running.
+
+If a backup fails, the server logs the error to stderr, keeps existing backups,
+and retries at a later scheduled attempt. Cleanup failures are also logged and
+retried, so more than two backups can temporarily remain after an error or
+interruption. Disabling backups does not remove existing snapshots. Backup
+timing uses the system clock; a clock set earlier than the newest backup is
+reported as an error until time catches up.
+
+To restore a backup, stop **all** servers using the database. Move the current
+database and any adjacent `-wal` and `-shm` files together to a safe location,
+then copy the chosen backup to the original database path. Start the server
+again with the same embedding model. Do not copy a backup over a live database
+or leave old WAL or shared-memory files beside the restored database.
 
 ## MCP setup
 
@@ -105,6 +136,7 @@ $projectRoot = (Get-Location).Path
             env = [ordered]@{
                 EMBED_MODEL_PATH = (Join-Path $projectRoot 'models\nomic-embed-text-v1.5.Q8_0.gguf')
                 MEMORY_DB_PATH = (Join-Path $projectRoot 'test-memory.db')
+                MEMORY_AUTO_BACKUP = 'true'
             }
         }
     }

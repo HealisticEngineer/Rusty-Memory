@@ -1,7 +1,10 @@
 use std::{
     path::Path,
     sync::{Arc, Mutex, OnceLock},
+    time::Duration,
 };
+
+mod backup;
 
 use anyhow::{Context, Result, anyhow, ensure};
 use llama_cpp_2::{
@@ -27,6 +30,7 @@ use zerocopy::IntoBytes;
 const EMBEDDING_DIM: usize = 768;
 const DEFAULT_MODEL_PATH: &str = "./models/nomic-embed-text-v1.5.Q8_0.gguf";
 const DEFAULT_DB_PATH: &str = "./vector_memory.db";
+const BACKUP_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const RECALL_SQL: &str = "
     SELECT m.id, m.content, m.tag, v.distance
     FROM vec_memories v
@@ -52,6 +56,10 @@ enum EngineCommand {
     Forget {
         id: i64,
         reply: oneshot::Sender<ToolResult<bool>>,
+    },
+    Backup {
+        manager: Arc<backup::BackupManager>,
+        reply: oneshot::Sender<ToolResult<Duration>>,
     },
 }
 
@@ -120,6 +128,13 @@ impl EngineClient {
                     EngineCommand::Forget { id, reply } => {
                         let _ = reply.send(engine.forget(id).map_err(|error| error.to_string()));
                     }
+                    EngineCommand::Backup { manager, reply } => {
+                        let _ = reply.send(
+                            manager
+                                .run(&engine.db)
+                                .map_err(|error| format!("{error:#}")),
+                        );
+                    }
                 }
             }
         });
@@ -167,6 +182,66 @@ impl EngineClient {
         result
             .await
             .map_err(|_| "memory engine worker dropped its response".to_string())?
+    }
+
+    async fn backup(&self, manager: Arc<backup::BackupManager>) -> ToolResult<Duration> {
+        let (reply, result) = oneshot::channel();
+        self.sender
+            .send(EngineCommand::Backup { manager, reply })
+            .map_err(|_| "memory engine worker has stopped".to_string())?;
+        result
+            .await
+            .map_err(|_| "memory engine worker dropped its response".to_string())?
+    }
+}
+
+fn auto_backup_enabled(value: Option<&str>) -> Result<bool> {
+    match value {
+        None | Some("true") => Ok(true),
+        Some("false") => Ok(false),
+        Some(_) => Err(anyhow!("MEMORY_AUTO_BACKUP must be true or false")),
+    }
+}
+
+fn backup_manager(
+    enabled: bool,
+    path: &Path,
+    interval: Duration,
+) -> Result<Option<Arc<backup::BackupManager>>> {
+    if enabled {
+        Ok(Some(Arc::new(backup::BackupManager::new(path, interval)?)))
+    } else {
+        Ok(None)
+    }
+}
+
+fn start_backup_scheduler(
+    engine: EngineClient,
+    manager: Arc<backup::BackupManager>,
+    interval: Duration,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(backup_schedule(interval, move || {
+        let engine = engine.clone();
+        let manager = Arc::clone(&manager);
+        async move { engine.backup(manager).await }
+    }))
+}
+
+async fn backup_schedule<F, Fut>(interval: Duration, mut backup: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = ToolResult<Duration>>,
+{
+    let mut delay = interval;
+    loop {
+        tokio::time::sleep(delay).await;
+        delay = match backup().await {
+            Ok(next) => next,
+            Err(error) => {
+                tracing::error!("automatic database backup failed: {error}");
+                interval
+            }
+        };
     }
 }
 
@@ -519,18 +594,70 @@ async fn main() -> Result<()> {
     let model_path =
         std::env::var("EMBED_MODEL_PATH").unwrap_or_else(|_| DEFAULT_MODEL_PATH.to_string());
     let db_path = std::env::var("MEMORY_DB_PATH").unwrap_or_else(|_| DEFAULT_DB_PATH.to_string());
+    let auto_backup = match std::env::var("MEMORY_AUTO_BACKUP") {
+        Ok(value) => auto_backup_enabled(Some(&value))?,
+        Err(std::env::VarError::NotPresent) => auto_backup_enabled(None)?,
+        Err(error) => return Err(anyhow!("invalid MEMORY_AUTO_BACKUP: {error}")),
+    };
 
-    let engine = EngineClient::start(model_path, db_path).await?;
-    let service = MemoryServer::new(engine)
+    let engine = EngineClient::start(model_path, db_path.clone()).await?;
+    let backup_manager = backup_manager(auto_backup, Path::new(&db_path), BACKUP_INTERVAL)?;
+    let service = MemoryServer::new(engine.clone())
         .serve(rmcp::transport::stdio())
         .await?;
-    service.waiting().await?;
+    let scheduler =
+        backup_manager.map(|manager| start_backup_scheduler(engine, manager, BACKUP_INTERVAL));
+    let result = service.waiting().await;
+    if let Some(scheduler) = scheduler {
+        scheduler.abort();
+        let _ = scheduler.await;
+    }
+    result?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_backup_configuration_is_strict_and_enabled_by_default() {
+        assert!(auto_backup_enabled(None).unwrap());
+        assert!(auto_backup_enabled(Some("true")).unwrap());
+        assert!(!auto_backup_enabled(Some("false")).unwrap());
+        assert!(auto_backup_enabled(Some("TRUE")).is_err());
+        assert!(auto_backup_enabled(Some("")).is_err());
+        assert!(
+            backup_manager(false, Path::new(""), BACKUP_INTERVAL)
+                .unwrap()
+                .is_none()
+        );
+        assert!(backup_manager(true, Path::new(""), BACKUP_INTERVAL).is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn backup_schedule_waits_retries_and_stops_when_aborted() {
+        let interval = Duration::from_secs(900);
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let task = tokio::spawn(backup_schedule(interval, move || {
+            let sender = sender.clone();
+            async move {
+                sender.send(()).unwrap();
+                Err("simulated failure".to_string())
+            }
+        }));
+        tokio::task::yield_now().await;
+        tokio::time::advance(interval - Duration::from_secs(1)).await;
+        assert!(receiver.try_recv().is_err());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        receiver.recv().await.unwrap();
+        tokio::time::advance(interval).await;
+        receiver.recv().await.unwrap();
+        task.abort();
+        let _ = task.await;
+        tokio::time::advance(interval).await;
+        assert!(receiver.try_recv().is_err());
+    }
 
     #[test]
     fn l2_normalization_produces_a_unit_vector_and_rejects_invalid_values() {
