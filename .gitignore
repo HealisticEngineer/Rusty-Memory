@@ -1,0 +1,11 @@
+/target/
+/models/
+*.gguf
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+.env
+.env.*

@@ -1,0 +1,202 @@
+# Rusty Memory
+
+Rusty Memory is a local, stdio-based Model Context Protocol (MCP) server for
+persistent semantic memory. It computes embeddings in-process with
+[`llama.cpp`](https://github.com/ggml-org/llama.cpp) and stores memory text and
+vectors in SQLite using [`sqlite-vec`](https://github.com/asg017/sqlite-vec).
+It does not require an external vector database or embedding API.
+
+The server exposes three tools:
+
+| Tool | Inputs | Purpose |
+| --- | --- | --- |
+| `remember` | `content` (string), optional `tag` (string) | Store a memory and return its ID. |
+| `recall` | `query` (string), optional `limit` (integer, default 5) | Return similar memories with their IDs, tags, distances, and content. |
+| `forget` | `id` (integer) | Delete a memory and its vector. |
+
+Embeddings are L2-normalized and stored as 768-dimensional vectors. Metadata
+and vectors are inserted or deleted together in SQLite transactions. Inference
+and database operations run on a blocking worker, and logs go to stderr so
+stdout remains available for MCP messages.
+
+## Requirements
+
+- Rust and Cargo with edition 2024 support: install them with
+  [rustup](https://rustup.rs/).
+- C and C++ build tools, CMake, and libclang for the native dependencies. On
+  Windows, install the **Desktop development with C++** workload using
+  [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/),
+  [CMake](https://cmake.org/download/), and
+  [LLVM/Clang](https://releases.llvm.org/download.html). Make CMake and Clang
+  available on your `PATH`; if libclang is not found, set `LIBCLANG_PATH` to
+  the directory containing `libclang.dll`.
+- A compatible **768-dimensional** GGUF embedding model. The default is
+  [Nomic Embed Text v1.5 Q8_0](https://huggingface.co/nomic-ai/nomic-embed-text-v1.5-GGUF/blob/main/nomic-embed-text-v1.5.Q8_0.gguf).
+  Download the file separately; it is not included in this project.
+- GitHub Copilot CLI or VS Code with Copilot to use the MCP tools.
+
+The examples below use Windows PowerShell. First open a terminal in your
+checkout's root directory, the directory containing `Cargo.toml`.
+
+## Build and configure
+
+1. Download the GGUF model into a new `models` directory:
+
+   ```powershell
+   New-Item -ItemType Directory -Force -Path '.\models' | Out-Null
+   curl.exe --fail --location --output '.\models\nomic-embed-text-v1.5.Q8_0.gguf' 'https://huggingface.co/nomic-ai/nomic-embed-text-v1.5-GGUF/resolve/main/nomic-embed-text-v1.5.Q8_0.gguf'
+   ```
+
+   The download is approximately 140 MiB. Check the command for errors
+   before continuing.
+
+2. Build the server from the project root:
+
+   ```powershell
+   cargo build --release
+   ```
+
+   The executable is `target\release\rusty-memory.exe`. A debug build from
+   `cargo build` is available under `target\debug` instead.
+
+3. Configure the MCP client using one of the sections below.
+
+### Database creation
+
+If the database file does not exist, the server creates it and initializes its
+tables on startup after loading the model. You do not need to create the file
+manually or install SQLite separately. The database's parent directory must
+already exist and be writable.
+
+The server reads these environment variables at startup:
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `EMBED_MODEL_PATH` | `./models/nomic-embed-text-v1.5.Q8_0.gguf` | Path to the GGUF model. |
+| `MEMORY_DB_PATH` | `./vector_memory.db` | SQLite database path; created if absent. |
+| `RUST_LOG` | `info` | Logging filter, for example `debug`. |
+
+Default paths are relative to the **server process's working directory**, not
+necessarily the project directory. Use absolute paths in MCP configuration.
+The model path is checked for `nomic` (case-insensitive); when present, the
+server adds Nomic's `search_document: ` and `search_query: ` prefixes. Keep
+`nomic` in the path when using a Nomic model.
+
+Use the same model for a database throughout its lifetime. The database does
+not track model identity, so changing models can make existing embeddings
+incompatible even when their dimensions match. Start a new database or clear
+and recreate it before switching models.
+
+## MCP setup
+
+### GitHub Copilot CLI
+
+From a PowerShell terminal in the project root, generate a configuration with
+absolute paths for your checkout:
+
+```powershell
+$projectRoot = (Get-Location).Path
+[ordered]@{
+    mcpServers = [ordered]@{
+        'rusty-memory' = [ordered]@{
+            type = 'stdio'
+            command = (Join-Path $projectRoot 'target\release\rusty-memory.exe')
+            args = @()
+            env = [ordered]@{
+                EMBED_MODEL_PATH = (Join-Path $projectRoot 'models\nomic-embed-text-v1.5.Q8_0.gguf')
+                MEMORY_DB_PATH = (Join-Path $projectRoot 'test-memory.db')
+            }
+        }
+    }
+} | ConvertTo-Json -Depth 5
+```
+
+Copy the output into
+`%USERPROFILE%\.copilot\mcp-config.json` (or
+`$COPILOT_HOME\mcp-config.json` if `COPILOT_HOME` is set). If the file already
+exists, merge just the generated `rusty-memory` entry into its existing
+`mcpServers` object instead of replacing other servers. The generated
+`test-memory.db` is created automatically at the project root when the server
+starts. To use another database, change `MEMORY_DB_PATH` to an absolute path
+in an existing writable directory.
+
+In Copilot CLI, run `/mcp reload` after editing and `/mcp list` to inspect
+available servers. You can also use a trusted workspace's root `.mcp.json`
+with the same `mcpServers` format. Copilot CLI does **not** directly read
+`.vscode\mcp.json`.
+
+### VS Code with Copilot
+
+For the Copilot session target, the same user-level configuration above is
+shared with Copilot CLI on the same host. Alternatively, place the same JSON
+in `.mcp.json` at the workspace root. Existing definitions in either file
+should be merged rather than overwritten.
+
+In VS Code, select the **Copilot** session target, open **Chat: Open
+Customizations** from the Command Palette, and select **MCP Servers** to
+inspect or manage the server. Review any trust and tool-approval prompts.
+If the server does not appear, check its configuration scope and server output.
+Remote or container sessions need paths and configuration on the host where
+the server actually runs.
+
+The older editor-managed `.vscode\mcp.json` format uses a `servers` key
+instead of `mcpServers`; it is not the native configuration for new Copilot
+sessions. See the [VS Code MCP configuration reference](https://code.visualstudio.com/docs/agents/reference/mcp-configuration)
+for compatibility and current setup details.
+
+## Test
+
+### Automated tests
+
+From the project directory:
+
+```powershell
+cargo test
+```
+
+These tests cover normalization, SQLite metadata/vector synchronization,
+tool handlers, and tool registration. They use deterministic test embeddings
+and an in-memory database; they **do not** load or validate a real GGUF model.
+
+### End-to-end test
+
+Build the executable, download the model, and configure a client as above.
+The example configuration uses a separate `test-memory.db` so test data is
+isolated from the default database.
+
+Ask Copilot to use the `rusty-memory` tools, and inspect the actual tool calls
+and results rather than relying only on the generated response:
+
+1. Call `remember` with
+   `{"content":"My favorite color is blue","tag":"test"}` and note the
+   returned ID.
+2. Call `recall` with `{"query":"What color do I like?"}` and verify the
+   saved content appears in the results.
+3. Stop and restart the MCP server, then repeat the recall to check that the
+   memory persists.
+4. Call `forget` with the returned ID, for example `{"id":1}`. Recall again
+   to verify the memory is gone.
+
+The ID in step 4 is an example; use the ID returned by your own `remember`
+call. A new database should report no matches after its only memory is deleted.
+The automated tests do not guarantee that a particular GGUF file works; the
+end-to-end test exercises the actual model and native inference.
+
+## Clear test data
+
+Use `forget` to remove individual memories. To remove **all** test memories,
+stop every client/server process using the test database first. From the
+project root, check that `.\test-memory.db` is the intended test database; this
+permanently deletes its data:
+
+```powershell
+Remove-Item -LiteralPath '.\test-memory.db'
+```
+
+The server creates a new empty database at that path on its next start. If you
+configured another `MEMORY_DB_PATH`, use that exact path instead. Avoid deleting
+rows from just one table: the metadata and vector tables must stay in sync.
+
+Memory content is stored locally as ordinary SQLite data, not encrypted by
+this application. Anyone or any MCP client with access to the database or
+server can access stored content.
