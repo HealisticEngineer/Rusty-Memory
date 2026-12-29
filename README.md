@@ -200,8 +200,26 @@ or leave old WAL or shared-memory files beside the restored database.
 
 ### GitHub Copilot CLI
 
-From a PowerShell terminal in the project root, generate a configuration with
-absolute paths for your checkout:
+From a PowerShell terminal in the project root, add the built server to your
+Copilot CLI user configuration:
+
+```powershell
+$projectRoot = (Get-Location).Path
+copilot mcp add rusty-memory `
+    --env "EMBED_MODEL_PATH=$projectRoot\models\nomic-embed-text-v1.5.Q8_0.gguf" `
+    --env "MEMORY_DB_PATH=$projectRoot\test-memory.db" `
+    --env "MEMORY_AUTO_BACKUP=true" `
+    -- "$projectRoot\target\release\rusty-memory.exe"
+copilot mcp list
+```
+
+`copilot mcp add` writes to `%USERPROFILE%\.copilot\mcp-config.json` (or
+`$COPILOT_HOME\mcp-config.json` when `COPILOT_HOME` is set). The paths above
+assume the release executable and model are present in this checkout. The
+database is created automatically when the server starts.
+
+Alternatively, to create or edit the configuration manually, generate JSON
+with absolute paths:
 
 ```powershell
 $projectRoot = (Get-Location).Path
@@ -221,14 +239,10 @@ $projectRoot = (Get-Location).Path
 } | ConvertTo-Json -Depth 5
 ```
 
-Copy the output into
-`%USERPROFILE%\.copilot\mcp-config.json` (or
-`$COPILOT_HOME\mcp-config.json` if `COPILOT_HOME` is set). If the file already
-exists, merge just the generated `rusty-memory` entry into its existing
-`mcpServers` object instead of replacing other servers. The generated
-`test-memory.db` is created automatically at the project root when the server
-starts. To use another database, change `MEMORY_DB_PATH` to an absolute path
-in an existing writable directory.
+If the file already exists, merge just the generated `rusty-memory` entry into
+its existing `mcpServers` object instead of replacing other servers. To use
+another database, change `MEMORY_DB_PATH` to an absolute path in an existing
+writable directory.
 
 In Copilot CLI, run `/mcp reload` after editing and `/mcp list` to inspect
 available servers. You can also use a trusted workspace's root `.mcp.json`
