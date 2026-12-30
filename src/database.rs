@@ -11,8 +11,10 @@ use rusqlite::{
 };
 use zerocopy::IntoBytes;
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 const MAX_DIMENSION: usize = 8192;
+const FTS_TABLE: &str = "memories_fts";
+const FTS_TRIGGERS: [&str; 3] = ["memories_fts_ai", "memories_fts_ad", "memories_fts_au"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ModelIdentity {
@@ -119,10 +121,63 @@ fn table_exists(db: &Connection, name: &str) -> Result<bool> {
 fn check_schema_version(db: &Connection) -> Result<i64> {
     let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
     ensure!(
-        version == 0 || version == SCHEMA_VERSION,
+        version == 0 || version == 1 || version == SCHEMA_VERSION,
         "unsupported database schema version {version}"
     );
     Ok(version)
+}
+
+fn create_fts_schema(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "CREATE VIRTUAL TABLE memories_fts USING fts5(
+            content,
+            tag,
+            content='memories',
+            content_rowid='id'
+        );
+        CREATE TRIGGER memories_fts_ai AFTER INSERT ON memories BEGIN
+            INSERT INTO memories_fts(rowid, content, tag)
+            VALUES (new.id, new.content, new.tag);
+        END;
+        CREATE TRIGGER memories_fts_ad AFTER DELETE ON memories BEGIN
+            INSERT INTO memories_fts(memories_fts, rowid, content, tag)
+            VALUES ('delete', old.id, old.content, old.tag);
+        END;
+        CREATE TRIGGER memories_fts_au AFTER UPDATE ON memories BEGIN
+            INSERT INTO memories_fts(memories_fts, rowid, content, tag)
+            VALUES ('delete', old.id, old.content, old.tag);
+            INSERT INTO memories_fts(rowid, content, tag)
+            VALUES (new.id, new.content, new.tag);
+        END;
+        INSERT INTO memories_fts(memories_fts) VALUES ('rebuild');",
+    )?;
+    Ok(())
+}
+
+fn validate_fts_schema(db: &Connection) -> Result<()> {
+    let sql: String = db
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            [FTS_TABLE],
+            |row| row.get(0),
+        )
+        .context("memory full-text index is missing")?;
+    ensure!(
+        sql.to_ascii_lowercase().contains("using fts5"),
+        "memory full-text index has an unsupported schema"
+    );
+    let triggers: i64 = db.query_row(
+        "SELECT count(*) FROM sqlite_master
+         WHERE type = 'trigger' AND name IN (?1, ?2, ?3)",
+        FTS_TRIGGERS,
+        |row| row.get(0),
+    )?;
+    ensure!(
+        triggers == FTS_TRIGGERS.len() as i64,
+        "memory full-text index synchronization triggers are incomplete"
+    );
+    db.prepare("SELECT content, tag FROM memories_fts LIMIT 0")?;
+    Ok(())
 }
 
 fn create_vectors(db: &Connection, dimension: usize) -> Result<()> {
@@ -274,6 +329,25 @@ pub(crate) fn prepare(db: &Connection, identity: &ModelIdentity, adopt_legacy: b
             identity.dimension
         );
         validate_vector_schema(&transaction, identity.dimension)?;
+        validate_fts_schema(&transaction)?;
+    } else if version == 1 {
+        ensure!(!adopt_legacy, "database already has embedding metadata");
+        ensure!(
+            has_memories && has_vectors,
+            "memory database schema is incomplete"
+        );
+        let stored = read_metadata(&transaction)?;
+        ensure!(
+            stored == *identity,
+            "embedding model or pipeline does not match this database (stored SHA-256 {}, dimension {}; configured SHA-256 {}, dimension {}); rebuild with the migrate command",
+            stored.fingerprint,
+            stored.dimension,
+            identity.fingerprint,
+            identity.dimension
+        );
+        validate_vector_schema(&transaction, identity.dimension)?;
+        create_fts_schema(&transaction)?;
+        transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     } else {
         ensure!(
             !table_exists(&transaction, "embedding_metadata")?,
@@ -319,6 +393,7 @@ pub(crate) fn prepare(db: &Connection, identity: &ModelIdentity, adopt_legacy: b
             create_vectors(&transaction, identity.dimension)?;
         }
         write_metadata(&transaction, identity)?;
+        create_fts_schema(&transaction)?;
     }
     transaction.commit()?;
     Ok(())
@@ -468,7 +543,7 @@ pub(crate) fn migrate(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Embedder, MemoryEngine, register_vec_extension};
+    use crate::{Embedder, MemoryEngine, RecallOptions, register_vec_extension};
     use std::process::Command;
 
     struct TestDir(PathBuf);
@@ -560,6 +635,76 @@ mod tests {
         assert!(prepare(&db, &original, false).is_err());
         assert!(ModelIdentity::new("a".repeat(64), 0, false).is_err());
         assert!(ModelIdentity::new("a".repeat(64), MAX_DIMENSION + 1, false).is_err());
+    }
+
+    #[test]
+    fn version_one_database_is_upgraded_with_backfilled_and_synchronized_fts() {
+        register_vec_extension().unwrap();
+        let db = Connection::open_in_memory().unwrap();
+        let identity = identity(3, 'a');
+        prepare(&db, &identity, false).unwrap();
+        insert(
+            &db,
+            "configuration lives in src/database.rs",
+            Some("code"),
+            &[1.0, 0.0, 0.0],
+        );
+
+        db.execute_batch(
+            "DROP TRIGGER memories_fts_ai;
+             DROP TRIGGER memories_fts_ad;
+             DROP TRIGGER memories_fts_au;
+             DROP TABLE memories_fts;
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+        assert_eq!(check_schema_version(&db).unwrap(), 1);
+        prepare(&db, &identity, false).unwrap();
+        assert_eq!(check_schema_version(&db).unwrap(), SCHEMA_VERSION);
+        assert_eq!(read_metadata(&db).unwrap(), identity);
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM memories_fts WHERE memories_fts MATCH '\"src/database.rs\"'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+            1
+        );
+
+        db.execute(
+            "UPDATE memories SET content = 'configuration moved to src/settings.rs', tag = 'updated' WHERE id = 1",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM memories_fts WHERE memories_fts MATCH '\"src/database.rs\"'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM memories_fts WHERE memories_fts MATCH '\"updated\"'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+            1
+        );
+        db.execute("DELETE FROM memories WHERE id = 1", []).unwrap();
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM memories_fts WHERE memories_fts MATCH '\"updated\"'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+            0
+        );
     }
 
     #[test]
@@ -710,7 +855,12 @@ mod tests {
             db: destination,
             _db_lock: None,
         };
-        assert!(engine.recall("first", 5).unwrap().contains("first"));
+        assert!(
+            engine
+                .recall("first", &RecallOptions::semantic(5))
+                .unwrap()
+                .contains("first")
+        );
         assert_eq!(
             engine.remember("after migration", None).unwrap(),
             deleted_id + 1

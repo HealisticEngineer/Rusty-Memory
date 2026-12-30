@@ -298,7 +298,9 @@ mod tests {
             "ok"
         );
         engine.db = restored;
-        let recalled = engine.recall("backup test memory", 5).unwrap();
+        let recalled = engine
+            .recall("backup test memory", &crate::RecallOptions::semantic(5))
+            .unwrap();
         assert!(recalled.contains("backup test memory"));
         assert!(recalled.contains("tag: wal"));
     }
