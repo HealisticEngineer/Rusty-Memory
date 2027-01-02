@@ -382,3 +382,9 @@ rows from just one table: the metadata and vector tables must stay in sync.
 Memory content is stored locally as ordinary SQLite data, not encrypted by
 this application. Anyone or any MCP client with access to the database or
 server can access stored content.
+
+## License
+
+Rusty Memory is licensed under the [MIT License](LICENSE). Organizations of
+any size may use it without paying a license fee, subject to the license terms.
+Dependencies and separately downloaded models have their own licenses.
