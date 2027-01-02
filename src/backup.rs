@@ -283,7 +283,10 @@ mod tests {
         initialize_schema(&db).unwrap();
         let mut engine = MemoryEngine::for_test().unwrap();
         engine.db = db;
-        engine.remember("backup test memory", Some("wal")).unwrap();
+        let original = engine.remember("backup test memory", Some("wal")).unwrap();
+        let current = engine
+            .supersede(original, "backup test memory updated", None, false)
+            .unwrap();
 
         let manager = BackupManager::new(&path, Duration::from_secs(900)).unwrap();
         run_at(&manager, &engine.db, 1_000_000_000_000).unwrap();
@@ -303,6 +306,9 @@ mod tests {
             .unwrap();
         assert!(recalled.contains("backup test memory"));
         assert!(recalled.contains("tag: wal"));
+        let history = engine.history(current, None, 10).unwrap();
+        assert!(history.contains("status: superseded"));
+        assert!(history.contains("backup test memory updated"));
     }
 
     #[tokio::test]
