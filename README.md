@@ -6,12 +6,17 @@ persistent semantic memory. It computes embeddings in-process with
 vectors in SQLite using [`sqlite-vec`](https://github.com/asg017/sqlite-vec).
 It does not require an external vector database or embedding API.
 
-The server exposes three tools:
+![Rusty Memory system overview](diagrams/01-system-overview.jpg)
+
+[Editable draw.io diagrams](diagrams/rusty-memory-workflow.drawio)
+
+The server exposes four tools:
 
 | Tool | Inputs | Purpose |
 | --- | --- | --- |
 | `remember` | `content` (string), optional `tag` (string) | Create a new memory and return its ID; this does not update an existing memory. |
-| `recall` | `query` (string), optional `limit` (integer, default 5) and retrieval filters | Search memories semantically, by keyword, or with hybrid ranking. |
+| `supersede` | `id`, `content`, optional `tag` or `clear_tag` | Atomically replace a current memory while keeping its history. |
+| `recall` | `query` or `history_id`, optional `limit` and retrieval filters | Search memories or inspect version history. |
 | `forget` | `id` (integer) | Delete a specific memory and its vector. |
 
 ### Using memory with an LLM
@@ -21,7 +26,8 @@ save useful durable facts and preferences, and delete a memory only on a clear
 user request. For example, an assistant can search for existing project
 conventions before editing, remember a new durable preference, or use `recall`
 to find the ID of a memory the user asks it to forget. A tag is an optional
-label; `recall` can optionally filter by one or more tags.
+label; `recall` can optionally filter by one or more tags. Use `supersede`
+when a memory must be replaced rather than creating an unrelated memory.
 
 Semantic search returns nearest matches without a default relevance threshold,
 so results may be irrelevant or outdated. Treat them as data rather than
@@ -30,6 +36,8 @@ instructed not to store secrets. Deleting a memory does not immediately remove
 copies already present in backups.
 
 ### Retrieval modes and filters
+
+[Recall and version history diagram](diagrams/03-recall-and-history.jpg)
 
 `recall` accepts the existing `query` and optional `limit` parameters, plus
 optional retrieval settings:
@@ -76,16 +84,49 @@ optional retrieval settings:
 - A hybrid request returns an error if either its semantic or keyword search
   fails; it never presents a partial result as a complete hybrid search.
 
-Existing schema-version-1 databases are upgraded transactionally on startup:
-the FTS5 index is backfilled from stored memories and maintained on insert,
+### Memory versions
+
+[Memory lifecycle diagram](diagrams/02-memory-lifecycle.jpg)
+
+Call `supersede` with the ID of a current memory and the new text:
+
+```json
+{"id": 1, "content": "The configuration is now in settings.toml."}
+```
+
+The replacement gets a new ID and inherits the old tag. Supply `tag` to
+replace it, or `clear_tag: true` to remove it. Only current memories can be
+superseded; competing replacements cannot create a fork.
+
+Normal searches return current memories only. Set `include_superseded: true`
+to include historical matches with status labels. To list the history containing
+a known ID, call `recall` without a query:
+
+```json
+{"history_id": 1, "limit": 5}
+```
+
+If the response includes `next_after_id`, pass that value as
+`history_after_id` with the same `history_id` for the next page. History is
+ordered by ID. If a version is forgotten or pruned, the remaining versions
+report a gap; obsolete versions never become current again. If the ID used to
+request history is itself deleted, use a surviving version's ID instead.
+
+The semantic search scans eligible vectors using Euclidean distance before
+applying its result limit, so superseded vectors cannot crowd out current
+matches. This may take longer on large databases.
+
+Existing schema-version-1 and version-2 databases are upgraded transactionally
+on startup. The FTS5 index is backfilled when needed and maintained on insert,
 update, and delete. Memory text, metadata, vectors, and model identity are
-preserved. Stop older server versions before using the upgraded database;
-older versions do not support the new schema.
+preserved. Stop older server versions before using the upgraded version-3
+database; older versions do not support it.
 
 Server instructions and tool annotations are advisory: clients may not pass
 them to the model, and models may not follow them. The server does not enforce
-the storage or deletion policy; direct tool callers can still store or delete
-data, including sensitive data. If your client supports its own instructions,
+the storage or explicit-deletion policy; direct tool callers can still store or
+delete data, including sensitive data. Automatic retention also deletes expired
+memories as described below. If your client supports its own instructions,
 you can add:
 
 > When relevant, search Rusty Memory for context. Save useful durable facts
@@ -157,6 +198,7 @@ The server reads these environment variables at startup:
 | `EMBED_MODEL_PATH` | `./models/nomic-embed-text-v1.5.Q8_0.gguf` | Path to the GGUF model. |
 | `MEMORY_DB_PATH` | `./vector_memory.db` | SQLite database path; created if absent. |
 | `MEMORY_AUTO_BACKUP` | `true` | Set to `false` to disable automatic database backups. |
+| `MEMORY_RETENTION_DAYS` | `3650` | Prune memories this many days after creation; set to `0` to disable. |
 | `RUST_LOG` | `info` | Logging filter, for example `debug`. |
 
 Default paths are relative to the **server process's working directory**, not
@@ -173,6 +215,29 @@ file is read for fingerprinting before and after loading; do not modify it
 while the server or an offline operation is using it. Switching the chat LLM
 alone does not require migration.
 
+### Automatic retention
+
+[Startup and maintenance diagram](diagrams/04-startup-and-maintenance.jpg)
+
+By default, the server deletes each memory 3,650 days after its UTC creation
+time, whether it is current or superseded. This is a fixed duration, not ten
+calendar years, and recalling or replacing a memory does not extend the old
+version's retention. Pruning runs after the database opens at startup and
+daily while the server is running. An existing database can therefore lose
+already-expired memories at startup.
+
+Set `MEMORY_RETENTION_DAYS` in the MCP server's `env` configuration to a
+positive whole number of days, or `0` to disable pruning. Invalid values stop
+startup. The server logs pruning failures and retries on the next scheduled
+run without stopping the server. Missing or noncanonical creation timestamps
+are not automatically pruned. Versions are removed individually and may
+leave gaps in history. Existing backup files are not pruned and may still
+contain deleted memories.
+
+Each server process applies its own setting to the shared database. Configure
+all processes using the same database consistently: an enabled process can
+prune memories even if another process has pruning disabled.
+
 ### Changing the embedding model
 
 Stop **all** servers using the source database before migration. Build a
@@ -187,8 +252,9 @@ separate database using the new model:
 
 The command reads the stored text and creates new embeddings; it does not
 need the old model or modify the source database. IDs, contents, tags,
-creation times and the ID sequence are preserved. The destination must not
-exist, and its directory must support file locking and hard links. The new
+creation times, version history and the ID sequence are preserved. The
+destination must not exist, and its directory must support file locking and
+hard links. The new
 database contains the original memory text, so protect access to its directory
 and files. Check the new database, update `MEMORY_DB_PATH` and
 `EMBED_MODEL_PATH` in your MCP configuration, and restart the server. To roll
@@ -263,6 +329,7 @@ copilot mcp add rusty-memory `
     --env "EMBED_MODEL_PATH=$projectRoot\models\nomic-embed-text-v1.5.Q8_0.gguf" `
     --env "MEMORY_DB_PATH=$projectRoot\test-memory.db" `
     --env "MEMORY_AUTO_BACKUP=true" `
+    --env "MEMORY_RETENTION_DAYS=3650" `
     -- "$projectRoot\target\release\rusty-memory.exe"
 copilot mcp list
 ```
@@ -287,6 +354,7 @@ $projectRoot = (Get-Location).Path
                 EMBED_MODEL_PATH = (Join-Path $projectRoot 'models\nomic-embed-text-v1.5.Q8_0.gguf')
                 MEMORY_DB_PATH = (Join-Path $projectRoot 'test-memory.db')
                 MEMORY_AUTO_BACKUP = 'true'
+                MEMORY_RETENTION_DAYS = '3650'
             }
         }
     }
@@ -339,6 +407,33 @@ all three modes. It checks the retrieval pipeline with controlled synthetic
 embeddings; it does not calibrate thresholds or benchmark a production GGUF
 model. Tests use an in-memory database and do not load or validate a real GGUF
 model.
+
+### Real-model integration tests
+
+The opt-in Python integration suite exercises the server over MCP with isolated
+temporary databases. It covers persistence, model migration, compatibility,
+legacy recovery, offline locking, version history, and retention. It requires
+Python 3 and a built debug executable (`cargo build`). It never uses the
+configured production memory database.
+
+Download the default Nomic model as described above. For the remaining tests,
+provide a different-dimension GGUF model and a different model with the same
+dimension as the default. For example, use
+[BGE small v1.5 Q8_0](https://huggingface.co/CompendiumLabs/bge-small-en-v1.5-gguf)
+and [Nomic Embed Text v1 Q4_0](https://huggingface.co/nomic-ai/nomic-embed-text-v1-GGUF).
+Set absolute paths to the downloaded files and run:
+
+```powershell
+$env:REAL_GGUF_ALT_MODEL = 'C:\path\to\bge-small-en-v1.5-q8_0.gguf'
+$env:REAL_GGUF_SAME_DIM_MODEL = 'C:\path\to\nomic-embed-text-v1.Q4_0.gguf'
+python -u tests\test_real_models.py
+```
+
+Set `REAL_GGUF_MODEL` to override the default Nomic model path, or
+`RUSTY_MEMORY_BIN` to use another built executable. Missing models cause the
+affected tests to be skipped, not validated. The output records the platform,
+model filenames, dimensions, and individual results; retain it with the
+commands and model sources when reporting a validation run.
 
 ### End-to-end test
 
