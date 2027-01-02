@@ -11,7 +11,7 @@ use rusqlite::{
 };
 use zerocopy::IntoBytes;
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 const MAX_DIMENSION: usize = 8192;
 const FTS_TABLE: &str = "memories_fts";
 const FTS_TRIGGERS: [&str; 3] = ["memories_fts_ai", "memories_fts_ad", "memories_fts_au"];
@@ -121,7 +121,7 @@ fn table_exists(db: &Connection, name: &str) -> Result<bool> {
 fn check_schema_version(db: &Connection) -> Result<i64> {
     let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
     ensure!(
-        version == 0 || version == 1 || version == SCHEMA_VERSION,
+        (0..=SCHEMA_VERSION).contains(&version),
         "unsupported database schema version {version}"
     );
     Ok(version)
@@ -151,6 +151,35 @@ fn create_fts_schema(db: &Connection) -> Result<()> {
         END;
         INSERT INTO memories_fts(memories_fts) VALUES ('rebuild');",
     )?;
+    Ok(())
+}
+
+fn create_history_schema(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "ALTER TABLE memories ADD COLUMN superseded_by_id INTEGER;
+         ALTER TABLE memories ADD COLUMN superseded_at DATETIME;
+         ALTER TABLE memories ADD COLUMN history_gap_before INTEGER NOT NULL DEFAULT 0;
+         ALTER TABLE memories ADD COLUMN lineage_id INTEGER;
+         UPDATE memories SET lineage_id = id;
+         CREATE UNIQUE INDEX memories_superseded_by_idx
+             ON memories(superseded_by_id) WHERE superseded_by_id IS NOT NULL;
+         CREATE INDEX memories_lineage_idx ON memories(lineage_id, id);",
+    )?;
+    Ok(())
+}
+
+fn validate_history_schema(db: &Connection) -> Result<()> {
+    db.prepare(
+        "SELECT superseded_by_id, superseded_at, history_gap_before, lineage_id FROM memories LIMIT 0",
+    )
+    .context("memory history schema is incomplete")?;
+    let indexes: i64 = db.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type = 'index'
+         AND name IN ('memories_superseded_by_idx', 'memories_lineage_idx')",
+        [],
+        |row| row.get(0),
+    )?;
+    ensure!(indexes == 2, "memory history indexes are incomplete");
     Ok(())
 }
 
@@ -330,7 +359,7 @@ pub(crate) fn prepare(db: &Connection, identity: &ModelIdentity, adopt_legacy: b
         );
         validate_vector_schema(&transaction, identity.dimension)?;
         validate_fts_schema(&transaction)?;
-    } else if version == 1 {
+    } else if version == 1 || version == 2 {
         ensure!(!adopt_legacy, "database already has embedding metadata");
         ensure!(
             has_memories && has_vectors,
@@ -346,8 +375,11 @@ pub(crate) fn prepare(db: &Connection, identity: &ModelIdentity, adopt_legacy: b
             identity.dimension
         );
         validate_vector_schema(&transaction, identity.dimension)?;
-        create_fts_schema(&transaction)?;
-        transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        if version == 1 {
+            create_fts_schema(&transaction)?;
+        } else {
+            validate_fts_schema(&transaction)?;
+        }
     } else {
         ensure!(
             !table_exists(&transaction, "embedding_metadata")?,
@@ -395,8 +427,84 @@ pub(crate) fn prepare(db: &Connection, identity: &ModelIdentity, adopt_legacy: b
         write_metadata(&transaction, identity)?;
         create_fts_schema(&transaction)?;
     }
+    if version < SCHEMA_VERSION {
+        create_history_schema(&transaction)?;
+        transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    }
+    validate_history_schema(&transaction)?;
     transaction.commit()?;
     Ok(())
+}
+
+fn delete_in_transaction(transaction: &Transaction<'_>, id: i64) -> Result<bool> {
+    let successor: Option<Option<i64>> = transaction
+        .query_row(
+            "SELECT superseded_by_id FROM memories WHERE id = ?1",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(successor) = successor else {
+        return Ok(false);
+    };
+    if let Some(successor) = successor {
+        transaction.execute(
+            "UPDATE memories SET history_gap_before = 1 WHERE id = ?1",
+            [successor],
+        )?;
+    }
+    transaction.execute(
+        "UPDATE memories SET superseded_by_id = NULL WHERE superseded_by_id = ?1",
+        [id],
+    )?;
+    transaction.execute("DELETE FROM vec_memories WHERE memory_id = ?1", [id])?;
+    transaction.execute("DELETE FROM memories WHERE id = ?1", [id])?;
+    Ok(true)
+}
+
+pub(crate) fn delete_memory(db: &mut Connection, id: i64) -> Result<bool> {
+    let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let deleted = delete_in_transaction(&transaction, id)?;
+    transaction.commit()?;
+    Ok(deleted)
+}
+
+pub(crate) fn prune_expired(
+    db: &mut Connection,
+    retention_days: u32,
+    batch_size: usize,
+) -> Result<usize> {
+    let now: f64 = db.query_row("SELECT julianday('now')", [], |row| row.get(0))?;
+    prune_expired_at(db, retention_days, batch_size, now)
+}
+
+fn prune_expired_at(
+    db: &mut Connection,
+    retention_days: u32,
+    batch_size: usize,
+    now: f64,
+) -> Result<usize> {
+    ensure!(retention_days > 0, "retention must be positive");
+    ensure!(batch_size > 0 && now.is_finite(), "invalid pruning bounds");
+    let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let ids = {
+        let mut statement = transaction.prepare(
+            "SELECT id FROM memories
+             WHERE created_at = strftime('%Y-%m-%d %H:%M:%S', julianday(created_at))
+               AND julianday(created_at) <= ?1 - ?2
+             ORDER BY id LIMIT ?3",
+        )?;
+        let rows = statement.query_map(
+            params![now, retention_days, i64::try_from(batch_size)?],
+            |row| row.get::<_, i64>(0),
+        )?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for id in &ids {
+        delete_in_transaction(&transaction, *id)?;
+    }
+    transaction.commit()?;
+    Ok(ids.len())
 }
 
 pub(crate) fn migrate(
@@ -431,7 +539,7 @@ pub(crate) fn migrate(
     let source = Connection::open_with_flags(source_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .context("failed to open source database")?;
     source.execute_batch("BEGIN")?;
-    check_schema_version(&source)?;
+    let source_version = check_schema_version(&source)?;
     ensure!(
         table_exists(&source, "memories")?,
         "source has no memories table"
@@ -475,8 +583,12 @@ pub(crate) fn migrate(
         let destination = Connection::open(&temporary)?;
         prepare(&destination, identity, false)?;
         let transaction = destination.unchecked_transaction()?;
-        let mut statement =
-            source.prepare("SELECT id, content, tag, created_at FROM memories ORDER BY id")?;
+        let query = if source_version >= 3 {
+            "SELECT id, content, tag, created_at, superseded_by_id, superseded_at, history_gap_before, lineage_id FROM memories ORDER BY id"
+        } else {
+            "SELECT id, content, tag, created_at, NULL, NULL, 0, id FROM memories ORDER BY id"
+        };
+        let mut statement = source.prepare(query)?;
         let mut rows = statement.query([])?;
         let mut count = 0;
         while let Some(row) = rows.next()? {
@@ -484,6 +596,10 @@ pub(crate) fn migrate(
             let content: String = row.get(1)?;
             let tag: Option<String> = row.get(2)?;
             let created_at: Option<String> = row.get(3)?;
+            let superseded_by_id: Option<i64> = row.get(4)?;
+            let superseded_at: Option<String> = row.get(5)?;
+            let history_gap_before: i64 = row.get(6)?;
+            let lineage_id: i64 = row.get(7)?;
             let embedding =
                 embed(&content).with_context(|| format!("failed to embed memory {id}"))?;
             ensure!(
@@ -492,8 +608,9 @@ pub(crate) fn migrate(
                 "invalid embedding for memory {id}"
             );
             transaction.execute(
-                "INSERT INTO memories(id, content, tag, created_at) VALUES (?1, ?2, ?3, ?4)",
-                params![id, content, tag, created_at],
+                "INSERT INTO memories(id, content, tag, created_at, superseded_by_id, superseded_at, history_gap_before, lineage_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![id, content, tag, created_at, superseded_by_id, superseded_at, history_gap_before, lineage_id],
             )?;
             transaction.execute(
                 "INSERT INTO vec_memories(memory_id, embedding) VALUES (?1, ?2)",
@@ -544,7 +661,7 @@ pub(crate) fn migrate(
 mod tests {
     use super::*;
     use crate::{Embedder, MemoryEngine, RecallOptions, register_vec_extension};
-    use std::process::Command;
+    use std::{process::Command, time::Duration};
 
     struct TestDir(PathBuf);
 
@@ -605,6 +722,17 @@ mod tests {
         )
         .unwrap();
         let id = db.last_insert_rowid();
+        let history: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('memories') WHERE name = 'lineage_id')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        if history {
+            db.execute("UPDATE memories SET lineage_id = id WHERE id = ?1", [id])
+                .unwrap();
+        }
         db.execute(
             "INSERT INTO vec_memories(memory_id, embedding) VALUES (?1, ?2)",
             params![id, vector.as_bytes()],
@@ -638,6 +766,322 @@ mod tests {
     }
 
     #[test]
+    fn version_two_upgrade_preserves_memories_and_rolls_back_on_model_mismatch() {
+        register_vec_extension().unwrap();
+        let db = Connection::open_in_memory().unwrap();
+        let original = identity(3, 'a');
+        prepare(&db, &original, false).unwrap();
+        let id = insert(&db, "existing", Some("tag"), &[1.0, 0.0, 0.0]);
+        db.execute_batch(
+            "DROP INDEX memories_superseded_by_idx;
+             DROP INDEX memories_lineage_idx;
+             ALTER TABLE memories DROP COLUMN lineage_id;
+             ALTER TABLE memories DROP COLUMN history_gap_before;
+             ALTER TABLE memories DROP COLUMN superseded_at;
+             ALTER TABLE memories DROP COLUMN superseded_by_id;
+             PRAGMA user_version = 2;",
+        )
+        .unwrap();
+        assert!(prepare(&db, &identity(3, 'b'), false).is_err());
+        assert_eq!(check_schema_version(&db).unwrap(), 2);
+        prepare(&db, &original, false).unwrap();
+        let saved: (String, i64, Option<i64>) = db
+            .query_row(
+                "SELECT content, lineage_id, superseded_by_id FROM memories WHERE id = ?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(saved, ("existing".into(), id, None));
+    }
+
+    #[test]
+    fn failed_schema_upgrade_rolls_back_all_history_changes() {
+        register_vec_extension().unwrap();
+        let db = Connection::open_in_memory().unwrap();
+        let original = identity(3, 'a');
+        prepare(&db, &original, false).unwrap();
+        db.execute_batch(
+            "DROP INDEX memories_superseded_by_idx;
+             DROP INDEX memories_lineage_idx;
+             ALTER TABLE memories DROP COLUMN lineage_id;
+             ALTER TABLE memories DROP COLUMN history_gap_before;
+             ALTER TABLE memories DROP COLUMN superseded_at;
+             ALTER TABLE memories DROP COLUMN superseded_by_id;
+             CREATE TABLE conflicting_index (value INTEGER);
+             CREATE INDEX memories_lineage_idx ON conflicting_index(value);
+             PRAGMA user_version = 2;",
+        )
+        .unwrap();
+        assert!(prepare(&db, &original, false).is_err());
+        assert_eq!(check_schema_version(&db).unwrap(), 2);
+        let history_columns: i64 = db.query_row(
+            "SELECT count(*) FROM pragma_table_info('memories') WHERE name = 'superseded_by_id'",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(history_columns, 0);
+    }
+
+    #[test]
+    fn pruning_uses_creation_age_and_preserves_history_gaps() {
+        let mut engine = MemoryEngine::for_test().unwrap();
+        let expired = engine.remember("old record", None).unwrap();
+        let current = engine
+            .supersede(expired, "current record", None, false)
+            .unwrap();
+        let malformed = engine.remember("malformed", None).unwrap();
+        let undated = engine.remember("undated", None).unwrap();
+        engine.db.execute(
+            "UPDATE memories SET created_at = datetime('2040-01-01 00:00:00', '-3650 days') WHERE id = ?1",
+            [expired],
+        ).unwrap();
+        engine.db.execute(
+            "UPDATE memories SET created_at = datetime('2040-01-01 00:00:00', '-3649 days') WHERE id = ?1",
+            [current],
+        ).unwrap();
+        engine
+            .db
+            .execute(
+                "UPDATE memories SET created_at = '2020-02-31 00:00:00' WHERE id = ?1",
+                [malformed],
+            )
+            .unwrap();
+        engine
+            .db
+            .execute(
+                "UPDATE memories SET created_at = NULL WHERE id = ?1",
+                [undated],
+            )
+            .unwrap();
+        let now: f64 = engine
+            .db
+            .query_row("SELECT julianday('2040-01-01 00:00:00')", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(prune_expired_at(&mut engine.db, 3650, 1, now).unwrap(), 1);
+        assert_eq!(prune_expired_at(&mut engine.db, 3650, 1, now).unwrap(), 0);
+        let history = engine.history(current, None, 10).unwrap();
+        assert!(history.contains("gap_before: true"), "{history}");
+        assert!(!history.contains("old record"));
+        assert_eq!(
+            engine
+                .db
+                .query_row("SELECT count(*) FROM memories", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            3
+        );
+        assert_eq!(
+            engine
+                .db
+                .query_row("SELECT count(*) FROM vec_memories", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            3
+        );
+        assert_eq!(
+            engine
+                .db
+                .query_row(
+                    "SELECT count(*) FROM memories_fts WHERE memories_fts MATCH 'old'",
+                    [],
+                    |row| row.get::<_, i64>(0)
+                )
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn migration_preserves_version_links_and_gap_metadata() {
+        let dir = TestDir::new();
+        let source_path = dir.0.join("history.db");
+        let destination_path = dir.0.join("migrated.db");
+        register_vec_extension().unwrap();
+        let source = Connection::open(&source_path).unwrap();
+        prepare(&source, &identity(3, 'a'), false).unwrap();
+        let first = insert(&source, "first", None, &[1.0, 0.0, 0.0]);
+        let second = insert(&source, "second", None, &[0.0, 1.0, 0.0]);
+        source
+            .execute(
+                "UPDATE memories SET lineage_id = ?1, history_gap_before = 1 WHERE id = ?2",
+                params![first, second],
+            )
+            .unwrap();
+        source.execute("UPDATE memories SET superseded_at = '2025-01-01 00:00:00', superseded_by_id = ?1 WHERE id = ?2", params![second, first]).unwrap();
+        drop(source);
+        let embedder = Embedder::for_test(5, 'b');
+        migrate(
+            &source_path,
+            &destination_path,
+            &embedder.identity,
+            |text| embedder.document(text),
+        )
+        .unwrap();
+        let destination = Connection::open(destination_path).unwrap();
+        let state: (i64, Option<i64>, Option<String>) = destination
+            .query_row(
+                "SELECT lineage_id, superseded_by_id, superseded_at FROM memories WHERE id = ?1",
+                [first],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            state,
+            (first, Some(second), Some("2025-01-01 00:00:00".into()))
+        );
+        let state: (i64, bool) = destination
+            .query_row(
+                "SELECT lineage_id, history_gap_before FROM memories WHERE id = ?1",
+                [second],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(state, (first, true));
+    }
+
+    #[test]
+    fn concurrent_replacements_do_not_fork_history() {
+        let dir = TestDir::new();
+        let path = dir.0.join("concurrent.db");
+        register_vec_extension().unwrap();
+        let db = Connection::open(&path).unwrap();
+        prepare(&db, &identity(3, 'a'), false).unwrap();
+        let original = insert(&db, "original", None, &[1.0, 0.0, 0.0]);
+        drop(db);
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let mut threads = Vec::new();
+        for content in ["replacement one", "replacement two"] {
+            let path = path.clone();
+            let barrier = std::sync::Arc::clone(&barrier);
+            threads.push(std::thread::spawn(move || {
+                let db = Connection::open(path).unwrap();
+                db.busy_timeout(Duration::from_secs(5)).unwrap();
+                let mut engine = MemoryEngine {
+                    embedder: Embedder::for_test(3, 'a'),
+                    db,
+                    _db_lock: None,
+                };
+                barrier.wait();
+                engine.supersede(original, content, None, false).is_ok()
+            }));
+        }
+        let successes = threads
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .filter(|success| *success)
+            .count();
+        assert_eq!(successes, 1);
+        let db = Connection::open(path).unwrap();
+        let count: i64 = db
+            .query_row("SELECT count(*) FROM memories", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn concurrent_pruning_of_a_shared_database_is_idempotent() {
+        let dir = TestDir::new();
+        let path = dir.0.join("pruning.db");
+        register_vec_extension().unwrap();
+        let db = Connection::open(&path).unwrap();
+        prepare(&db, &identity(3, 'a'), false).unwrap();
+        for _ in 0..10 {
+            insert(&db, "expired", None, &[1.0, 0.0, 0.0]);
+        }
+        drop(db);
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let mut threads = Vec::new();
+        for _ in 0..2 {
+            let path = path.clone();
+            let barrier = std::sync::Arc::clone(&barrier);
+            threads.push(std::thread::spawn(move || {
+                let mut db = Connection::open(path).unwrap();
+                db.busy_timeout(Duration::from_secs(5)).unwrap();
+                let now: f64 = db
+                    .query_row("SELECT julianday('2040-01-01 00:00:00')", [], |row| {
+                        row.get(0)
+                    })
+                    .unwrap();
+                barrier.wait();
+                prune_expired_at(&mut db, 3650, 100, now).unwrap()
+            }));
+        }
+        let deleted: usize = threads
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .sum();
+        assert_eq!(deleted, 10);
+        let db = Connection::open(path).unwrap();
+        for table in ["memories", "vec_memories", "memories_fts"] {
+            let count: i64 = db
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(count, 0, "{table}");
+        }
+    }
+
+    #[test]
+    fn prune_process_helper() {
+        let Ok(path) = std::env::var("RUSTY_MEMORY_PRUNE_TEST_DB") else {
+            return;
+        };
+        register_vec_extension().unwrap();
+        let mut db = Connection::open(path).unwrap();
+        db.busy_timeout(Duration::from_secs(5)).unwrap();
+        let now: f64 = db
+            .query_row("SELECT julianday('2040-01-01 00:00:00')", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        prune_expired_at(&mut db, 3650, 100, now).unwrap();
+    }
+
+    #[test]
+    fn shared_database_pruning_succeeds_across_processes() {
+        let dir = TestDir::new();
+        let path = dir.0.join("process-pruning.db");
+        register_vec_extension().unwrap();
+        let db = Connection::open(&path).unwrap();
+        prepare(&db, &identity(3, 'a'), false).unwrap();
+        for _ in 0..10 {
+            insert(&db, "expired", None, &[1.0, 0.0, 0.0]);
+        }
+        db.execute("UPDATE memories SET created_at = '2000-01-01 00:00:00'", [])
+            .unwrap();
+        drop(db);
+
+        let mut children = Vec::new();
+        for _ in 0..2 {
+            children.push(
+                Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "database::tests::prune_process_helper"])
+                    .env("RUSTY_MEMORY_PRUNE_TEST_DB", &path)
+                    .spawn()
+                    .unwrap(),
+            );
+        }
+        for mut child in children {
+            assert!(child.wait().unwrap().success());
+        }
+
+        let db = Connection::open(path).unwrap();
+        for table in ["memories", "vec_memories", "memories_fts"] {
+            let count: i64 = db
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(count, 0, "{table}");
+        }
+    }
+
+    #[test]
     fn version_one_database_is_upgraded_with_backfilled_and_synchronized_fts() {
         register_vec_extension().unwrap();
         let db = Connection::open_in_memory().unwrap();
@@ -655,6 +1099,12 @@ mod tests {
              DROP TRIGGER memories_fts_ad;
              DROP TRIGGER memories_fts_au;
              DROP TABLE memories_fts;
+             DROP INDEX memories_superseded_by_idx;
+             DROP INDEX memories_lineage_idx;
+             ALTER TABLE memories DROP COLUMN lineage_id;
+             ALTER TABLE memories DROP COLUMN history_gap_before;
+             ALTER TABLE memories DROP COLUMN superseded_at;
+             ALTER TABLE memories DROP COLUMN superseded_by_id;
              PRAGMA user_version = 1;",
         )
         .unwrap();
